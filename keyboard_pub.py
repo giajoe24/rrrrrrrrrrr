@@ -14,6 +14,8 @@
 
 # =====================================================================
 # 課題1：キーボード入力で /cmd_vel に速度を出すノード (Python)
+#        【次のキーまで保持する版】
+#        （押している間だけ動く版は keyboard_pub_release.py）
 #
 # 仕様
 #   - メッセージ型：geometry_msgs/msg/Twist
@@ -62,23 +64,6 @@ from rclpy.node import Node
 from geometry_msgs.msg import Twist
 
 
-# [自分で追加] キーを離したときの動きの切り替え
-#   True ：押している間だけ動く（キー入力が RELEASE_COUNT 回続けて
-#          来なければ「離した」とみなして止める）
-#   False：次のキーが押されるまで、最後の命令を保持して送り続ける
-#          （公式 teleop と同じ動き）
-#   仕様に明記がないので、アドバイザーに確認して切り替える。
-STOP_ON_RELEASE = True
-
-# [自分で追加] 「離した」とみなすまでの回数。50Hz なので 25回 = 0.5秒。
-#   ターミナルは「キーを離した」ことを教えてくれない。キーを押し続けると
-#   PC が同じ文字を連打してくれる（WWWW…）ので、その連打が途切れたら
-#   離したと判断する。
-#   押し始めにカクつくなら増やす（35 = 0.7秒 など）。押し始めから連打が
-#   始まるまでの待ち時間は、PC の設定で 0.25〜0.7秒くらい違うため。
-RELEASE_COUNT = 25
-
-
 def getKey(settings):
     # [ROS 2 版 106〜115行目 getKey() がベース]
     # ターミナルを「Enter不要」モードにする（ROS 2 版 111行目と同じ）
@@ -120,8 +105,6 @@ class MinimalPublisher(Node):
         # [ROS 2 版 118〜121行目 saveTerminalSettings() と同じ役割]
         #   ターミナルの元の設定を保存しておく（getKey で毎回戻すのに使う）
         self.settings = termios.tcgetattr(sys.stdin)
-        # [自分で追加] キーが続けて来なかった回数（STOP_ON_RELEASE 用）
-        self.count = 0
 
     def timer_callback(self):
         # 1秒に50回呼ばれる。中身は「1回分の仕事」だけ書く。
@@ -133,14 +116,6 @@ class MinimalPublisher(Node):
         #   何も押されていない回 ('') はメモを書き換えず、前のキーを覚えておく
         if key != '':
             self.key = key
-            self.count = 0          # キーが来たので数え直し
-        else:
-            self.count += 1         # キーが来なかったので1足す
-            # [自分で追加] 押している間だけ動かすモードのとき：
-            #   RELEASE_COUNT 回続けてキーが来なければ、離したとみなして止める
-            #   （self.key が '' になると、下の if のどれにも当てはまらず 0.0）
-            if STOP_ON_RELEASE and self.count > RELEASE_COUNT:
-                self.key = ''
 
         # 2. メモ (self.key) に合わせて速度を決める
         #   [公式 teleop の moveBindings (対応表) の代わりに if で直接書いた]
