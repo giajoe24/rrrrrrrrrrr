@@ -1,4 +1,5 @@
-# Copyright 2016 Open Source Robotics Foundation, Inc.
+# Copyright 2023 RealSense, Inc. All Rights Reserved.
+# Copyright(c) 2015-2017 RealSense, Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -28,28 +29,38 @@
 # 考え方は cam_test_memo.md にまとめた。
 #
 # ---------------------------------------------------------------------
-# このファイルの元になったもの
-#   [土台] ROS 2 公式チュートリアル
-#          「Writing a simple publisher and subscriber (Python)」の
-#          subscriber_member_function.py (MinimalSubscriber)
-#          https://docs.ros.org/en/humble/Tutorials/Beginner-Client-Libraries/
-#            Writing-A-Simple-Py-Publisher-And-Subscriber.html
-#   [参考] cv_bridge（ROS の画像 ⇔ OpenCV の画像の変換）
-#          https://github.com/ros-perception/vision_opencv/tree/humble/cv_bridge
-#          imgmsg_to_cv2(msg, 'bgr8') / imgmsg_to_cv2(msg, 'passthrough')
+# このファイルの元になったもの（RealSense 公式の2つのサンプルをつぎはぎ）
+#
+#   [表示の部分] RealSense 公式 librealsense の Python サンプル
+#          opencv_viewer_example.py
+#          https://github.com/IntelRealSense/librealsense/blob/master/
+#            wrappers/python/examples/opencv_viewer_example.py
+#          → カラーと深度を「左右に並べて」OpenCV で表示するサンプル。
+#            課題の表示の仕様とほぼ同じ。
+#          ただし、このサンプルはプログラムの中でカメラを直接起動している
+#          （12〜35行目の pipeline / config / pipeline.start）。
+#          課題の注意「Python ノード内でカメラの起動命令を出さない」に
+#          反するので、その部分は使わず、ROS のトピックから受け取る形に
+#          置き換えた。表示の部分（51〜67行目）はほぼそのまま使った。
+#
+#   [受け取る部分] RealSense 公式 realsense-ros の ROS 2 サンプル
+#          realsense2_camera/scripts/show_center_depth.py
+#          https://github.com/IntelRealSense/realsense-ros/blob/ros2-master/
+#            realsense2_camera/scripts/show_center_depth.py
+#          → 深度のトピックを Subscribe して、cv_bridge で変換するサンプル。
+#            ImageListener クラスの作り（27〜40行目）を土台にした。
+#            このサンプルが使っている pyrealsense2（3次元座標の計算）は
+#            課題Aでは使わないので入れていない。
+#
 #   [参考] 課題①（keyboard_pub.py）のタイマー
 #          「受け取る係」と「表示する係」を分けるのに使った
-#   [参考] OpenCV の applyColorMap / hconcat / imshow / waitKey
-#          https://docs.opencv.org/4.x/
 #
 # 自分で決めたこと
-#   - トピック名は ROS のパラメータにした（RealSense のバージョンや
-#     0.sensor.sh の設定で名前が変わるため。コードを直さずに変えられる）
-#   - QoS は qos_profile_sensor_data（センサー用の設定）にした
-#   - 受け取りと表示を分けた：
-#       カラーと深度は別々のトピックで、別々のタイミングで届く。
-#       届いたら「最新の1枚」を self に覚えておき、表示はタイマーで行う。
-#   - 深度画像は距離（mm）の数字なので、色を塗り直してから表示する
+#   - カラーも受け取るので、Subscription を2つにした（公式は深度だけ）
+#   - トピック名は ROS のパラメータにした（コードを直さずに変えられる）
+#   - QoS は qos_profile_sensor_data にした（公式は 1。下のコメント参照）
+#   - 表示はタイマーで行う（公式 opencv_viewer_example は while True の中。
+#     ROS では rclpy.spin がループ役なので、課題①と同じくタイマーにした）
 #   - 1秒ごとに実際の表示回数（FPS）をログに出す（30Hz 以上の確認用）
 #
 # ---------------------------------------------------------------------
@@ -66,9 +77,12 @@
 #        ros2 run cam_test cam_test
 #   5. トピック名が違うときは、実行時に指定する
 #        ros2 run cam_test cam_test --ros-args \
-#          -p color_topic:=/camera/color/image_raw \
-#          -p depth_topic:=/camera/depth/image_rect_raw
-#      （トピック名の調べ方：ros2 topic list | grep -i -e color -e depth）
+#          -p color_topic:=/xxx/color/image_raw \
+#          -p depth_topic:=/xxx/depth/image_rect_raw
+#      トピック名の調べ方（カメラを起動した状態で）：
+#        ros2 topic list | grep -i -e color -e depth
+#        ros2 node list                 ← カメラのノード名を調べる
+#        ros2 node info <ノード名>       ← Publishers: の下がトピック名
 #   ※ 先に 0.sensor.sh でカメラを起動しておくこと
 #   ※ 画面のある環境で動かすこと（SSH だけだとウィンドウが出せない）
 #   ※ 終了は、画像のウィンドウを選んで q キー、またはターミナルで Ctrl+C
@@ -77,53 +91,51 @@
 import cv2
 import numpy as np
 import rclpy
-from cv_bridge import CvBridge
+from cv_bridge import CvBridge, CvBridgeError      # [show_center_depth.py 19行目]
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image as msg_Image      # [show_center_depth.py 17行目]
 
 
 DISPLAY_HZ = 50.0        # 表示の周期。仕様は 30Hz 以上なので余裕をもって 50Hz
-DEPTH_MAX_MM = 3000      # 深度の色づけの範囲（0〜3 m を青〜赤に塗る）
-WINDOW_NAME = 'cam_test  color | depth'
+WINDOW_NAME = 'RealSense'   # [opencv_viewer_example.py 65行目と同じ名前]
 
 
-class CamTest(Node):
+class ImageListener(Node):
+    # [show_center_depth.py 27〜36行目がベース]
 
     def __init__(self):
-        # [チュートリアルから] ノード名を変更
+        # [変更] 公式はファイル名からノード名を作っていた。課題に合わせて固定にした
         super().__init__('cam_test')
+        self.bridge = CvBridge()
 
-        # [自分で追加] トピック名をパラメータにする（初期値は RealSense の標準）
-        #   realsense2_camera 4.54 以降は /camera/camera/...、
-        #   それより前は /camera/... になることが多い
+        # [自分で追加] トピック名をパラメータにする
+        #   初期値は realsense-ros の標準（camera_namespace=camera, camera_name=camera）。
+        #   公式 show_center_depth.py は '/camera/depth/image_rect_raw'（古い名前）。
         color_topic = self.declare_parameter(
             'color_topic', '/camera/camera/color/image_raw').value
         depth_topic = self.declare_parameter(
             'depth_topic', '/camera/camera/depth/image_rect_raw').value
 
-        # [チュートリアルの create_subscription と同じ形]
-        #   型・トピック名・届いたら呼ぶ関数・QoS を指定する。
-        #   チュートリアルは QoS に 10 を渡していたが、カメラの画像は
-        #   「多少落ちても最新が欲しい」データなので、センサー用の設定にした。
-        #   （送る側が reliable でも、受け取る側が best effort なら
-        #     つながる。逆だとつながらない）
-        self.color_sub = self.create_subscription(
-            Image, color_topic, self.color_callback, qos_profile_sensor_data)
-        self.depth_sub = self.create_subscription(
-            Image, depth_topic, self.depth_callback, qos_profile_sensor_data)
-
-        # [cv_bridge] ROS の画像 → OpenCV の画像に変換する「翻訳係」
-        self.bridge = CvBridge()
+        # [show_center_depth.py 32行目] create_subscription で受け取りを登録する
+        #   [変更] 公式は QoS に 1 を渡している（reliable、最新1つだけ保持）。
+        #   ここでは qos_profile_sensor_data（best effort）にした。
+        #   送る側が reliable でも best effort でもつながるので、
+        #   0.sensor.sh の設定がどちらでも受け取れる。
+        #   [自分で追加] 公式は深度だけ。課題はカラーも必要なので2つにした。
+        self.sub_color = self.create_subscription(
+            msg_Image, color_topic, self.imageColorCallback, qos_profile_sensor_data)
+        self.sub_depth = self.create_subscription(
+            msg_Image, depth_topic, self.imageDepthCallback, qos_profile_sensor_data)
 
         # [自分で追加] 最新の1枚を覚えておくメモ（課題①の self.key と同じ考え方）
-        self.color = None
-        self.depth = None
+        self.color_image = None
+        self.depth_image = None
 
-        # [課題①のタイマーと同じ] 表示は一定の周期で行う
+        # [自分で追加] 表示はタイマーで行う（課題①と同じ）
         self.timer = self.create_timer(1.0 / DISPLAY_HZ, self.timer_callback)
 
-        # [自分で追加] 表示回数を数えて、1秒ごとにFPSを出す
+        # [自分で追加] 表示回数を数えて、1秒ごとに FPS を出す
         self.frame_count = 0
         self.last_report = self.get_clock().now()
 
@@ -132,84 +144,93 @@ class CamTest(Node):
         self.get_logger().info('画像が届くのを待っています…（q で終了）')
 
     # -----------------------------------------------------------------
-    # 受け取る係：届くたびに呼ばれる（チュートリアルの listener_callback）
+    # 受け取る係：届くたびに呼ばれる
     # -----------------------------------------------------------------
-    def color_callback(self, msg):
-        # 'bgr8'：OpenCV が普通に使う「青・緑・赤 各8ビット」の形に変換
-        self.color = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
+    def imageColorCallback(self, data):
+        # [show_center_depth.py 38〜40、57〜59行目の形] cv_bridge で変換する
+        #   'bgr8'：OpenCV がふつうに使う「青・緑・赤」の形にそろえる
+        try:
+            self.color_image = self.bridge.imgmsg_to_cv2(data, 'bgr8')
+        except CvBridgeError as e:
+            self.get_logger().error(str(e))
 
-    def depth_callback(self, msg):
-        # 'passthrough'：中身をそのまま受け取る（深度は色ではなく距離の数字）
-        #   RealSense の深度は普通 16UC1（16ビットの整数、単位 mm）
-        depth = self.bridge.imgmsg_to_cv2(msg, 'passthrough')
-        # 32FC1（小数、単位 m）で届く設定の場合は mm にそろえる
-        if depth.dtype != np.uint16:
-            depth = np.nan_to_num(depth * 1000.0).astype(np.uint16)
-        self.depth = depth
+    def imageDepthCallback(self, data):
+        # [show_center_depth.py 40行目そのまま] data.encoding = 届いた形のまま変換
+        #   RealSense の深度は 16UC1（16ビット整数、単位 mm）
+        try:
+            self.depth_image = self.bridge.imgmsg_to_cv2(data, data.encoding)
+        except CvBridgeError as e:
+            self.get_logger().error(str(e))
 
     # -----------------------------------------------------------------
     # 表示する係：タイマーで 50回/秒
     # -----------------------------------------------------------------
     def timer_callback(self):
-        # まだ両方そろっていなければ何もしない
-        if self.color is None or self.depth is None:
+        # [opencv_viewer_example.py 44〜45行目の考え方]
+        #   両方そろっていなければ表示しない
+        if self.color_image is None or self.depth_image is None:
             return
 
-        depth_color = self.colorize_depth(self.depth)
+        color_image = self.color_image
+        depth_image = self.depth_image
 
-        # 左右に並べるには、高さと色の数（3チャンネル）がそろっている必要がある。
-        # RealSense はカラーと深度の解像度が違うことがあるので、深度をカラーに合わせる。
-        h, w = self.color.shape[:2]
-        if depth_color.shape[:2] != (h, w):
-            depth_color = cv2.resize(depth_color, (w, h),
-                                     interpolation=cv2.INTER_NEAREST)
+        # [opencv_viewer_example.py 51〜52行目そのまま]
+        #   深度は距離（mm）の数字なので、そのままだと真っ黒に見える。
+        #   8ビットに縮めて（alpha=0.03 → 約 8.5 m で 255）、色を塗る
+        #   （近い＝青、遠い＝赤）
+        depth_colormap = cv2.applyColorMap(
+            cv2.convertScaleAbs(depth_image, alpha=0.03), cv2.COLORMAP_JET)
 
-        combined = cv2.hconcat([self.color, depth_color])   # 左：カラー、右：深度
-        cv2.imshow(WINDOW_NAME, combined)
+        # [opencv_viewer_example.py 54〜62行目そのまま]
+        #   解像度が違うときは、カラーを深度の大きさに合わせてから並べる
+        depth_colormap_dim = depth_colormap.shape
+        color_colormap_dim = color_image.shape
+        if depth_colormap_dim != color_colormap_dim:
+            resized_color_image = cv2.resize(
+                color_image, dsize=(depth_colormap_dim[1], depth_colormap_dim[0]),
+                interpolation=cv2.INTER_AREA)
+            images = np.hstack((resized_color_image, depth_colormap))
+        else:
+            images = np.hstack((color_image, depth_colormap))
 
-        # waitKey は「画面を描き直す」役もある。これがないとウィンドウが更新されない。
-        # 1ミリ秒だけ待つので、タイマーの周期はほとんど遅れない。
+        # [opencv_viewer_example.py 64〜67行目そのまま] 表示する
+        #   waitKey(1) は画面を描き直す役もある（これがないと更新されない）
+        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+        cv2.imshow(WINDOW_NAME, images)
         key = cv2.waitKey(1) & 0xFF
+
+        # [自分で追加] q キーで終了
         if key == ord('q'):
             self.get_logger().info('q が押されたので終了します')
             raise SystemExit
 
         self.report_fps()
 
-    def colorize_depth(self, depth):
-        """距離（mm）の画像を、見える色の画像に変える"""
-        # 0〜DEPTH_MAX_MM を 0〜255 に縮める（8ビットにする）
-        scaled = cv2.convertScaleAbs(depth, alpha=255.0 / DEPTH_MAX_MM)
-        # 近い = 青、遠い = 赤 の色を塗る
-        colored = cv2.applyColorMap(scaled, cv2.COLORMAP_JET)
-        # 距離 0 は「測れなかった点」なので黒にする
-        colored[depth == 0] = (0, 0, 0)
-        return colored
-
     def report_fps(self):
-        """1秒ごとに、実際に表示した回数（FPS）をログに出す"""
+        """[自分で追加] 1秒ごとに、実際に表示した回数（FPS）をログに出す"""
         self.frame_count += 1
         now = self.get_clock().now()
         elapsed = (now - self.last_report).nanoseconds / 1e9
         if elapsed >= 1.0:
-            fps = self.frame_count / elapsed
-            self.get_logger().info(f'表示 {fps:.1f} Hz')
+            self.get_logger().info(f'表示 {self.frame_count / elapsed:.1f} Hz')
             self.frame_count = 0
             self.last_report = now
 
 
 def main(args=None):
-    # [チュートリアルとほぼ同じ]
+    # [show_center_depth.py 98〜104行目とほぼ同じ]
     rclpy.init(args=args)
-    cam_test = CamTest()
+    listener = ImageListener()
     try:
-        rclpy.spin(cam_test)
+        rclpy.spin(listener)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        # [自分で追加] ウィンドウを閉じる
+        # [opencv_viewer_example.py 69〜72行目の finally にあたる部分]
+        #   公式は pipeline.stop()（カメラを止める）。このノードはカメラを
+        #   起動していないので止めない。代わりにウィンドウを閉じる。
         cv2.destroyAllWindows()
-        cam_test.destroy_node()
+        listener.destroy_node()
         rclpy.try_shutdown()
 
 

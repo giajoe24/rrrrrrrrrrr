@@ -2,6 +2,20 @@
 
 コードは `cam_test.py`。ここには、作る前に説明してもらった考え方をまとめておく。
 
+## 0. 参考にしたソース（RealSense 公式の2つ）
+
+| 役割 | ソース | 使った所 |
+| --- | --- | --- |
+| 表示（左右に並べる） | librealsense `wrappers/python/examples/opencv_viewer_example.py` | 深度の色づけ、解像度合わせ、`np.hstack`、`imshow` / `waitKey`（51〜67行目） |
+| 受け取り（Subscribe） | realsense-ros `realsense2_camera/scripts/show_center_depth.py`（ros2-master） | `ImageListener` の作り、`create_subscription`、cv_bridge の変換（17〜40行目） |
+
+- `opencv_viewer_example.py` は課題の表示の仕様（カラーと深度を左右に並べる）とほぼ同じ。
+  ただしプログラムの中でカメラを直接起動している（`pipeline.start`）ので、
+  課題の注意「Python ノード内でカメラの起動命令を出さない」に合わせて、
+  その部分を ROS のトピックから受け取る形（`show_center_depth.py` の書き方）に置き換えた。
+- 最初の版は汎用の ROS 2 チュートリアルから組み立てていたが、
+  「もっと近いソースがある」と指摘を受けて、公式の2つをつぎはぎする形に作り直した。
+
 ## 1. 根本：受け取る側（Subscriber）
 
 課題①は **送る側（Publisher）**。タイマーで自分から 50回/秒 送っていた。
@@ -34,10 +48,10 @@ depth = self.bridge.imgmsg_to_cv2(msg, 'passthrough') # 深度（そのまま）
 
 - 深度画像の中身は「色」ではなく「距離（mm）」の数字（16ビット整数）。
 - そのまま `imshow` すると、ほぼ真っ黒に見える。
-- だから **見える色に塗り直す**：
-  1. `convertScaleAbs` で 0〜3000 mm を 0〜255 に縮める
-  2. `applyColorMap` で 近い＝青、遠い＝赤 に塗る
-  3. 距離 0（測れなかった点）は黒にする
+- だから **見える色に塗り直す**（`opencv_viewer_example.py` 52行目そのまま）：
+  1. `convertScaleAbs(depth, alpha=0.03)` で 8ビット（0〜255）に縮める（約 8.5 m で 255）
+  2. `applyColorMap(..., COLORMAP_JET)` で 近い＝青、遠い＝赤 に塗る
+- 4m×2m のフィールドで色の差が小さく見えたら、`alpha` を大きくする（例 0.08 → 約 3 m で 255）。
 
 ## 4. 受け取る係と表示する係を分けた理由
 
@@ -51,7 +65,8 @@ depth = self.bridge.imgmsg_to_cv2(msg, 'passthrough') # 深度（そのまま）
 ## 5. 左右に並べる（hconcat）の条件
 
 - 2枚の **高さ** と **色の数（3チャンネル）** がそろっている必要がある。
-- RealSense はカラーと深度の解像度が違うことがある → 深度をカラーの大きさに合わせてから並べる。
+- RealSense はカラーと深度の解像度が違うことがある → カラーを深度の大きさに合わせてから並べる
+  （公式 `opencv_viewer_example.py` と同じ向き）。
 - 深度は色を塗った時点で3チャンネルになっている。
 
 ## 6. `cv2.waitKey(1)` が必要な理由
@@ -81,10 +96,10 @@ depth = self.bridge.imgmsg_to_cv2(msg, 'passthrough') # 深度（そのまま）
 
 | 症状 | 原因と対処 |
 | --- | --- |
-| 「画像が届くのを待っています」のまま | トピック名が違う → `ros2 topic list` で確認し、`-p color_topic:=...` で指定 |
+| 「画像が届くのを待っています」のまま | トピック名が違う → `ros2 topic list` で確認し、`-p color_topic:=...` で指定。ノードしか見つからないときは `ros2 node list` → `ros2 node info <ノード名>` の `Publishers:` を見る |
 | 何も届かない（トピック名は合っている） | QoS が合っていない、カメラが起動していない（`ros2 topic hz` で確認） |
 | ウィンドウが出ない / `cannot open display` | SSH だけで実行している → Jetson に画面をつなぐか、画面のある環境で |
-| 深度が真っ黒 / 真っ白 | `DEPTH_MAX_MM` が近すぎる・遠すぎる → 調整 |
+| 深度の色の差が小さい / 真っ赤 | `alpha=0.03` が合っていない → 大きくすると近い範囲がはっきりする |
 | `hconcat` でエラー | 高さかチャンネル数が違う（コードでは深度をカラーに合わせている） |
 | `ModuleNotFoundError: cv_bridge` | `sudo apt install ros-humble-cv-bridge`、package.xml の依存を確認 |
 
